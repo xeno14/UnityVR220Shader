@@ -3,6 +3,10 @@
 	Properties
 	{
 		_MainTex ("Texture", 2D) = "white" {}
+		_FOV ("Field of View (deg)", Range(1, 360)) = 220
+		_Radius ("Image Circle Radius (1 = half image height)", Float) = 1.0
+		_Center ("Image Circle Center Offset (uv)", Vector) = (0, 0, 0, 0)
+		_Aspect ("Source Image Aspect (width / height)", Float) = 1.3333333
 	}
 	SubShader
 	{
@@ -15,7 +19,7 @@
 			CGPROGRAM
 			#pragma vertex vert
 			#pragma fragment frag
-			
+
 			#include "UnityCG.cginc"
 
 			struct appdata
@@ -27,13 +31,16 @@
 			struct v2f
 			{
 				float2 uv : TEXCOORD0;
-				UNITY_FOG_COORDS(1)
 				float4 vertex : SV_POSITION;
 			};
 
 			sampler2D _MainTex;
 			float4 _MainTex_ST;
-			
+			float _FOV;
+			float _Radius;
+			float4 _Center;
+			float _Aspect;	// 元画像のアスペクト比 (テクスチャは 2 のべき乗に丸められることがあるので TexelSize は使わない)
+
 			v2f vert (appdata v)
 			{
 				v2f o;
@@ -41,44 +48,46 @@
 				o.uv = TRANSFORM_TEX(v.uv, _MainTex);
 				return o;
 			}
-			
+
 			fixed4 frag (v2f i) : SV_Target
 			{
 				// 【仮定】
-				// - 射影方式は正射影
-				// - 魚眼画像は中心(0, 0)、半径1の円であるとする
-				// - 魚眼画像は180度でちょうど画像の上下端に円が接している
+				// - 射影方式は等距離射影 (r ∝ 光軸からの角度)
+				// - 魚眼画像の円は画像中心 + _Center にあり、半径は _Radius (画像縦幅の半分を 1 とする)
+				// - 円周がちょうど画角 _FOV (VR220 なら 220度) に相当する
 
-				// 定数の定義
-				const float PI = 3.141592;			// 円周率
-				const float AR = 4.0 / 3.0;			// 画像アスペクト比
-				const float H = 2;					// 画像縦幅
-				const float W = H * AR;				// 画像縦幅
-
-				bool is_front = i.uv.x >= 0.5;		// 前面 or 背面
-				
-				// 前面以外は黒塗り
-				if (!is_front)
-					return fixed4(0,0,0,1);
-
-				// 前面を[0,1]x[0,1]へマップ
-				float u = 2*i.uv.x - 1;
-				float v = i.uv.y;
-
-				// 左右反転（法線を反転したので）
-				u = 1 - u;
+				const float PI = 3.14159265;
+				const fixed4 BLACK = fixed4(0, 0, 0, 1);
 
 				// 正距円筒図法の座標系
-				float phi = -PI/2 + u * PI;
-				float theta = v * PI;
+				// 経度 phi: uv.x = 0.75 が光軸 (正面)。法線を反転しているので左右反転込み
+				// 緯度 theta: 0 = 真下, PI = 真上
+				float phi = 2 * PI * (0.75 - i.uv.x);
+				float theta = i.uv.y * PI;
 
-				// 正射影
-				float x = abs(sin(theta)) / sqrt(1 + pow(tan(phi), -2)) * sign(phi);
-				float y = -cos(theta);
-				float2 p = float2(x, y);
+				// 視線方向の単位ベクトル (z: 光軸, x: 右, y: 上)
+				float3 d = float3(sin(theta) * sin(phi), -cos(theta), sin(theta) * cos(phi));
 
-				// 画像のuv座標への変換とテクスチャの取得
-				float2 uv_img = float2(p.x/W+0.5, p.y/H+0.5);
+				// 光軸からの角度
+				float alpha = acos(clamp(d.z, -1, 1));
+				float halfFov = radians(_FOV) * 0.5;
+
+				// 画角外は黒塗り
+				if (alpha > halfFov)
+					return BLACK;
+
+				// 等距離射影: 像高は角度に比例し、alpha = halfFov で円周 (半径 _Radius) に一致
+				float r = _Radius * alpha / halfFov;
+				float len = length(d.xy);
+				float2 p = len > 1e-6 ? d.xy / len * r : float2(0, 0);
+
+				// 画像のuv座標への変換 (画像縦幅 = 2, 横幅 = 2 * アスペクト比)
+				float2 uv_img = float2(p.x / (2 * _Aspect), p.y / 2) + 0.5 + _Center.xy;
+
+				// 画像外 (センサーでケラれた上下端など) は黒塗り
+				if (any(uv_img < 0) || any(uv_img > 1))
+					return BLACK;
+
 				return tex2D(_MainTex, uv_img);
 			}
 			ENDCG
